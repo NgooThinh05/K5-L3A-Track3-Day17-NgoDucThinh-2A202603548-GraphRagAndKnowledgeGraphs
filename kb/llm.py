@@ -29,6 +29,22 @@ from . import config
 _CACHE_FILE = config.CACHE_DIR / "llm_cache.jsonl"
 _lock = threading.Lock()
 _cache: dict[str, dict] | None = None
+_pace_lock = threading.Lock()
+_next_slot: dict[str, float] = {}
+
+
+def _pace(model: str) -> None:
+    rpm = float(os.getenv("LLM_RPM", "0") or 0)
+    if rpm <= 0:
+        return
+    interval = 60.0 / rpm
+    with _pace_lock:
+        now = time.monotonic()
+        slot = max(now, _next_slot.get(model, now))
+        _next_slot[model] = slot + interval
+    delay = slot - now
+    if delay > 0:
+        time.sleep(delay)
 
 
 @dataclass
@@ -117,7 +133,7 @@ def _load_cache() -> dict[str, dict]:
     if _cache is None:
         _cache = {}
         if _CACHE_FILE.exists():
-            for line in _CACHE_FILE.read_text().splitlines():
+            for line in _CACHE_FILE.read_text(encoding="utf-8").splitlines():
                 try:
                     row = json.loads(line)
                     _cache[row["key"]] = row
@@ -174,7 +190,7 @@ def _openai(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str,
     client = OpenAI(base_url=os.getenv("OPENAI_BASE_URL") or None)
     resp = client.chat.completions.create(
         # Newer OpenAI models take max_completion_tokens and reject a custom temperature.
-        model=model, max_completion_tokens=max_tokens,
+        model=model, max_completion_tokens=max(max_tokens, THINKING_FLOOR),
         messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}])
     u = resp.usage
     return resp.choices[0].message.content or "", u.prompt_tokens, u.completion_tokens
@@ -208,7 +224,7 @@ def _codex_cli(model: str, system: str, prompt: str, max_tokens: int) -> tuple[s
             input=full, capture_output=True, text=True, timeout=600, cwd=tempfile.gettempdir())
         if out.returncode != 0:
             raise RuntimeError(f"codex exec failed (exit {out.returncode}): {(out.stderr or out.stdout).strip()[-400:]}")
-        text = open(last.name).read().strip()
+        text = open(last.name, encoding="utf-8").read().strip()
     return text, approx_tokens(full), approx_tokens(text)
 
 
@@ -247,15 +263,20 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
         return row["text"]
 
     fn = _PROVIDERS[provider]
-    t0 = time.time()
-    for attempt in range(4):
+    for attempt in range(8):
+        if provider != "stub":
+            _pace(model)
+        t0 = time.time()
         try:
             text, tin, tout = fn(model, system, prompt, max_tokens)
             break
         except Exception as exc:  # retry transient errors with backoff
-            if attempt == 3 or provider == "stub":
+            msg = str(exc).lower()
+            is_rate = "429" in msg or "rate limit" in msg or type(exc).__name__ == "RateLimitError"
+            max_attempts = 8 if is_rate else 4
+            if attempt + 1 >= max_attempts or provider == "stub":
                 raise
-            wait = 2 ** attempt * 3
+            wait = min(60, 15 * (attempt + 1)) if is_rate else 2 ** attempt * 3
             print(f"  [llm] {type(exc).__name__}: {str(exc)[:120]} -> retry in {wait}s")
             time.sleep(wait)
     sec = time.time() - t0
@@ -269,7 +290,7 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
         row = {"key": key, "text": text, "in": tin, "out": tout, "sec": round(sec, 2)}
         with _lock:
             cache[key] = row
-            with _CACHE_FILE.open("a") as f:
+            with _CACHE_FILE.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
     return text
 
